@@ -28,9 +28,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit .sp
 import com.example.mob1.domain.model.Dossier
 import com.example.mob1.domain.model.DossierDetailInfo
+import com.example.mob1.domain.model.OrgUnit
 import com.example.mob1.domain.model.UploadDocument
 import com.example.mob1.presentation.components.*
 import com.example.mob1.ui.theme.MOB1Theme
@@ -47,6 +48,13 @@ fun DossierDetailContent(dossier: Dossier, viewModel: DossierViewModel? = null) 
     val isSubmitting by (viewModel?.isSubmittingCorrection?.collectAsState() ?: remember { mutableStateOf(false) })
     val correctionMessage by (viewModel?.correctionMessage?.collectAsState() ?: remember { mutableStateOf(null) })
 
+    val regions by (viewModel?.regions?.collectAsState() ?: remember { mutableStateOf(emptyList()) })
+    val companies by (viewModel?.companies?.collectAsState() ?: remember { mutableStateOf(emptyList()) })
+    val brigades by (viewModel?.brigades?.collectAsState() ?: remember { mutableStateOf(emptyList()) })
+    val selectedRegion by (viewModel?.selectedRegion?.collectAsState() ?: remember { mutableStateOf(null) })
+    val selectedCompany by (viewModel?.selectedCompany?.collectAsState() ?: remember { mutableStateOf(null) })
+    val selectedBrigade by (viewModel?.selectedBrigade?.collectAsState() ?: remember { mutableStateOf(null) })
+
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val stacked = maxWidth < 760.dp   // portrait: stack panels vertically
 
@@ -57,7 +65,17 @@ fun DossierDetailContent(dossier: Dossier, viewModel: DossierViewModel? = null) 
                 detail = detail,
                 isSubmitting = isSubmitting,
                 correctionMessage = correctionMessage,
+                regions = regions,
+                companies = companies,
+                brigades = brigades,
+                selectedRegion = selectedRegion,
+                selectedCompany = selectedCompany,
+                selectedBrigade = selectedBrigade,
                 modifier = m,
+                onLoadRegions = { viewModel?.loadRegions() },
+                onSelectRegion = { r -> viewModel?.selectRegion(r) },
+                onSelectCompany = { c -> viewModel?.selectCompany(c) },
+                onSelectBrigade = { b -> viewModel?.selectBrigade(b) },
                 onSubmitLocalisation = { outcomeCode, investigatedAddr, newAddr, comment, docs ->
                     viewModel?.submitLocalisation(
                         dossierId = dossier.id,
@@ -67,6 +85,17 @@ fun DossierDetailContent(dossier: Dossier, viewModel: DossierViewModel? = null) 
                         comment = comment,
                         documents = docs
                     )
+                },
+                onSubmitOutOfArea = { investigatedAddr, destUnitId, comment, docs ->
+                    if (!destUnitId.isNullOrBlank()) {
+                        viewModel?.submitOutOfArea(
+                            dossierId = dossier.id,
+                            investigatedAddress = investigatedAddr,
+                            destinationBrigadeUnitId = destUnitId,
+                            comment = comment,
+                            documents = docs
+                        )
+                    }
                 },
                 onSubmitCorrection = { outcomeCode, investigatedAddr, newAddr, comment, docs ->
                     viewModel?.submitCorrection(
@@ -196,8 +225,19 @@ private fun SectionsPanel(
     detail: DossierDetailInfo?,
     isSubmitting: Boolean,
     correctionMessage: String?,
+    regions: List<OrgUnit>,
+    companies: List<OrgUnit>,
+    brigades: List<OrgUnit>,
+    selectedRegion: OrgUnit?,
+    selectedCompany: OrgUnit?,
+    selectedBrigade: OrgUnit?,
     modifier: Modifier,
+    onLoadRegions: () -> Unit = {},
+    onSelectRegion: (OrgUnit?) -> Unit = {},
+    onSelectCompany: (OrgUnit?) -> Unit = {},
+    onSelectBrigade: (OrgUnit?) -> Unit = {},
     onSubmitLocalisation: (String, String, String?, String?, List<UploadDocument>) -> Unit = { _, _, _, _, _ -> },
+    onSubmitOutOfArea: (String, String?, String?, List<UploadDocument>) -> Unit = { _, _, _, _ -> },
     onSubmitCorrection: (String, String, String?, String?, List<UploadDocument>) -> Unit = { _, _, _, _, _ -> },
     onValidateDossier: () -> Unit = {},
     onSendToCompany: () -> Unit = {},
@@ -205,35 +245,47 @@ private fun SectionsPanel(
 ) {
     val c = MaterialTheme.app
     var isExamining by remember { mutableStateOf(false) }
-    var showValiderButton by remember { mutableStateOf(true) }
     var showConfirmationDialog by remember { mutableStateOf(false) }
     var pendingDecisionAction by remember { mutableStateOf<DecisionAction?>(null) }
 
-    val outcomeCodes = mapOf(
+    val stateName = detail?.workflowState.orEmpty()
+    val isUntreated = stateName == "AtBrigadeUntreated"
+    val isTreated = stateName == "AtBrigadeTreated" && detail?.hasPendingTransfer == false
+    val isValidated = stateName == "AtBrigadeValidated"
+
+    val allOutcomeCodes = mapOf(
         "Adresse initiale confirmée" to "InitialAddress",
+        "Nouvelle adresse" to "NewAddress",
         "Adresse inconnue" to "UnknownAddress",
         "Décédé" to "Deceased",
         "À l'étranger" to "Abroad",
         "Écroué" to "Incarcerated",
-        "Nouvelle adresse" to "NewAddress"
+        "Hors zone / autre brigade compétente" to "OutOfArea"
     )
+
+    val outcomeCodes = if (isTreated) {
+        allOutcomeCodes.filterKeys { it != "Hors zone / autre brigade compétente" }
+    } else {
+        allOutcomeCodes
+    }
     val outcomes = outcomeCodes.keys.toList()
 
     var selectedOutcome by remember { mutableStateOf(outcomes[0]) }
-    var selectedOptionValide by remember { mutableStateOf(true) } // true: Valide, false: Nouvelle adresse
+    var investigatedInput by remember(detail, dossier) {
+        mutableStateOf(
+            detail?.initialInvestigatedAddress?.ifBlank { detail?.referenceAddress }?.ifBlank { dossier.address }
+                ?: dossier.address
+        )
+    }
     var nouvelleAdresseInput by remember { mutableStateOf("") }
     var comment by remember { mutableStateOf("") }
     var dropdownExpanded by remember { mutableStateOf(false) }
 
-    val selectedCode = if (!selectedOptionValide) {
-        "NewAddress"
-    } else {
-        outcomeCodes[selectedOutcome] ?: "InitialAddress"
-    }
+    val selectedCode = outcomeCodes[selectedOutcome] ?: "InitialAddress"
     val requiredParts = detail?.requiredDocumentsByOutcome?.get(selectedCode)
         ?: when (selectedCode) {
             "InitialAddress", "NewAddress" -> listOf("ResidenceCertificate")
-            "UnknownAddress", "Abroad" -> listOf("PV")
+            "UnknownAddress", "Abroad", "OutOfArea" -> listOf("PV")
             "Deceased" -> listOf("PV", "DeathCertificate")
             "Incarcerated" -> listOf("PV", "IncarcerationBulletin")
             else -> emptyList()
@@ -243,6 +295,10 @@ private fun SectionsPanel(
     var pickedDocs by remember { mutableStateOf<Map<String, UploadDocument>>(emptyMap()) }
     var activePartToPick by remember { mutableStateOf<String?>(null) }
     var fileError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(selectedCode) {
+        pickedDocs = pickedDocs.filterKeys { it in requiredParts }
+    }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val partName = activePartToPick ?: return@rememberLauncherForActivityResult
@@ -276,13 +332,6 @@ private fun SectionsPanel(
         fileError = null
         pickedDocs = pickedDocs + (partName to UploadDocument(partName, fileName, mimeType, bytes))
     }
-
-    val isTreatedOrValidated = dossier.treatment.contains("Traité") || dossier.treatment.contains("Validé")
-
-    val stateName = detail?.workflowState.orEmpty()
-    val isUntreated = stateName == "AtBrigadeUntreated"
-    val isTreated = stateName == "AtBrigadeTreated" && detail?.hasPendingTransfer == false
-    val isValidated = stateName == "AtBrigadeValidated"
 
     // Decision Confirmation Dialogs (Op 09, 10, 11)
     if (pendingDecisionAction != null) {
@@ -329,10 +378,12 @@ private fun SectionsPanel(
 
     // Confirmation Dialog for Localisation / Correction
     if (showConfirmationDialog) {
-        val addressDetailText = if (selectedOptionValide) {
-            "Adresse validée"
-        } else {
+        val addressDetailText = if (selectedCode == "NewAddress") {
             if (nouvelleAdresseInput.isNotBlank()) "Nouvelle adresse : $nouvelleAdresseInput" else "Nouvelle adresse"
+        } else if (selectedCode == "OutOfArea") {
+            "Hors zone -> Destination: ${selectedBrigade?.name ?: "Non sélectionnée"}"
+        } else {
+            "Adresse examinée : $investigatedInput"
         }
 
         AlertDialog(
@@ -372,11 +423,15 @@ private fun SectionsPanel(
                     onClick = {
                         showConfirmationDialog = false
                         val docsToSend = requiredParts.mapNotNull { pickedDocs[it] }
-                        val invAddr = detail?.referenceAddress?.ifBlank { dossier.address } ?: dossier.address
+                        val invAddr = investigatedInput.trim()
                         val newAddr = if (selectedCode == "NewAddress") nouvelleAdresseInput.trim() else null
                         val cmt = comment.trim().ifBlank { null }
 
-                        if (isUntreated) {
+                        if (isUntreated && selectedCode == "OutOfArea") {
+                            if (selectedBrigade != null) {
+                                onSubmitOutOfArea(invAddr, selectedBrigade.id, cmt, docsToSend)
+                            }
+                        } else if (isUntreated) {
                             onSubmitLocalisation(selectedCode, invAddr, newAddr, cmt, docsToSend)
                         } else if (isTreated && detail?.currentLocalisationId != null) {
                             onSubmitCorrection(selectedCode, invAddr, newAddr, cmt, docsToSend)
@@ -428,20 +483,36 @@ private fun SectionsPanel(
                         }
                     }
 
-                    if (isTreatedOrValidated) {
+                    val isPendingTransfer = stateName == "InTransitToBrigade" || detail?.hasPendingTransfer == true
+
+                    if (isPendingTransfer) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(c.surfaceAlt)
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Default.Pending, null, tint = c.textMuted, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Transfert en cours...", style = MaterialTheme.typography.bodySmall, color = c.textMuted, fontWeight = FontWeight.Medium)
+                        }
+                    } else if (isTreated) {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
-                                onClick = { showValiderButton = true; isExamining = true },
+                                onClick = { pendingDecisionAction = DecisionAction.VALIDATE_AND_TRANSFER },
+                                enabled = !isSubmitting,
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = c.primary, contentColor = c.onPrimary),
                                 contentPadding = PaddingValues(horizontal = 18.dp),
                                 modifier = Modifier.height(48.dp)
                             ) {
-                                Text("Valider", style = MaterialTheme.typography.labelLarge)
+                                Text("Valider et transmettre", style = MaterialTheme.typography.labelLarge)
                             }
 
                             Button(
-                                onClick = { showValiderButton = true; isExamining = true },
+                                onClick = { isExamining = true },
+                                enabled = !isSubmitting,
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = c.primary, contentColor = c.onPrimary),
                                 contentPadding = PaddingValues(horizontal = 18.dp),
@@ -450,9 +521,21 @@ private fun SectionsPanel(
                                 Text("Corriger le résultat", style = MaterialTheme.typography.labelLarge)
                             }
                         }
+                    } else if (isValidated) {
+                        Button(
+                            onClick = { pendingDecisionAction = DecisionAction.SEND_TO_COMPANY },
+                            enabled = !isSubmitting,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = c.primary, contentColor = c.onPrimary),
+                            contentPadding = PaddingValues(horizontal = 18.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("Transmettre à la compagnie", style = MaterialTheme.typography.labelLarge)
+                        }
                     } else {
                         Button(
-                            onClick = { showValiderButton = true; isExamining = true },
+                            onClick = { isExamining = true },
+                            enabled = !isSubmitting,
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = c.primary, contentColor = c.onPrimary),
                             contentPadding = PaddingValues(horizontal = 22.dp),
@@ -528,59 +611,34 @@ private fun SectionsPanel(
                         }
                     }
 
-                    // Radio Buttons: Valide vs Nouvelle adresse
+                    // Adresse examinée (Read-only)
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        Text("Statut de l'adresse", style = MaterialTheme.typography.bodySmall, color = c.textSecondary, fontWeight = FontWeight.Medium)
+                        Text("Adresse examinée", style = MaterialTheme.typography.bodySmall, color = c.textSecondary, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(24.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            // Radio 1: Valide
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { selectedOptionValide = true }
-                                    .padding(vertical = 4.dp, horizontal = 6.dp)
-                            ) {
-                                RadioButton(
-                                    selected = selectedOptionValide,
-                                    onClick = { selectedOptionValide = true },
-                                    colors = RadioButtonDefaults.colors(selectedColor = c.primary)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Valide", style = MaterialTheme.typography.bodyLarge, color = c.textPrimary, fontWeight = FontWeight.Medium)
-                            }
-
-                            // Radio 2: Nouvelle adresse
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { selectedOptionValide = false }
-                                    .padding(vertical = 4.dp, horizontal = 6.dp)
-                            ) {
-                                RadioButton(
-                                    selected = !selectedOptionValide,
-                                    onClick = { selectedOptionValide = false },
-                                    colors = RadioButtonDefaults.colors(selectedColor = c.primary)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Nouvelle adresse", style = MaterialTheme.typography.bodyLarge, color = c.textPrimary, fontWeight = FontWeight.Medium)
-                            }
-                        }
+                        OutlinedTextField(
+                            value = investigatedInput,
+                            onValueChange = {},
+                            readOnly = true,
+                            modifier = Modifier.fillMaxWidth().height(52.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                unfocusedBorderColor = c.border,
+                                focusedBorderColor = c.primary,
+                                unfocusedContainerColor = c.surfaceAlt,
+                                focusedContainerColor = c.surfaceAlt
+                            ),
+                            singleLine = true
+                        )
                     }
 
-                    // Conditional Input Field when "Nouvelle adresse" radio is selected
-                    if (!selectedOptionValide) {
+                    // Conditional Input Field when "Nouvelle adresse" selected
+                    if (selectedCode == "NewAddress") {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            Text("Saisir la nouvelle adresse", style = MaterialTheme.typography.bodySmall, color = c.textSecondary, fontWeight = FontWeight.Medium)
+                            Text("Saisir la nouvelle adresse *", style = MaterialTheme.typography.bodySmall, color = c.textSecondary, fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(6.dp))
                             OutlinedTextField(
                                 value = nouvelleAdresseInput,
-                                onValueChange = { nouvelleAdresseInput = it },
+                                onValueChange = { if (it.length <= 1000) nouvelleAdresseInput = it },
                                 placeholder = { Text("Entrer la nouvelle adresse...") },
                                 modifier = Modifier.fillMaxWidth().height(52.dp),
                                 shape = RoundedCornerShape(10.dp),
@@ -593,12 +651,162 @@ private fun SectionsPanel(
                         }
                     }
 
+                    // Cascading Dropdowns for "Hors zone" (Région -> Compagnie -> Brigade)
+                    if (selectedCode == "OutOfArea") {
+                        LaunchedEffect(Unit) {
+                            onLoadRegions()
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                                .background(c.surfaceAlt)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("Destination hors zone", style = MaterialTheme.typography.titleSmall, color = c.textPrimary, fontWeight = FontWeight.Bold)
+
+                            // 1. Région Dropdown
+                            var regionExpanded by remember { mutableStateOf(false) }
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text("Région *", style = MaterialTheme.typography.bodySmall, color = c.textMuted)
+                                Spacer(Modifier.height(4.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                                        .background(c.surface)
+                                        .clickable { regionExpanded = true }
+                                        .padding(horizontal = 14.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(selectedRegion?.name ?: "Sélectionner une région...", style = MaterialTheme.typography.bodyMedium, color = if (selectedRegion != null) c.textPrimary else c.textMuted)
+                                        Icon(Icons.Default.ArrowDropDown, null, tint = c.textMuted)
+                                    }
+
+                                    DropdownMenu(
+                                        expanded = regionExpanded,
+                                        onDismissRequest = { regionExpanded = false }
+                                    ) {
+                                        regions.forEach { reg ->
+                                            DropdownMenuItem(
+                                                text = { Text("${reg.code} - ${reg.name}", style = MaterialTheme.typography.bodyMedium) },
+                                                onClick = {
+                                                    onSelectRegion(reg)
+                                                    regionExpanded = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Compagnie Dropdown
+                            if (selectedRegion != null) {
+                                var companyExpanded by remember { mutableStateOf(false) }
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text("Compagnie *", style = MaterialTheme.typography.bodySmall, color = c.textMuted)
+                                    Spacer(Modifier.height(4.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                                            .background(c.surface)
+                                            .clickable { companyExpanded = true }
+                                            .padding(horizontal = 14.dp),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(selectedCompany?.name ?: "Sélectionner une compagnie...", style = MaterialTheme.typography.bodyMedium, color = if (selectedCompany != null) c.textPrimary else c.textMuted)
+                                            Icon(Icons.Default.ArrowDropDown, null, tint = c.textMuted)
+                                        }
+
+                                        DropdownMenu(
+                                            expanded = companyExpanded,
+                                            onDismissRequest = { companyExpanded = false }
+                                        ) {
+                                            companies.forEach { comp ->
+                                                DropdownMenuItem(
+                                                    text = { Text("${comp.code} - ${comp.name}", style = MaterialTheme.typography.bodyMedium) },
+                                                    onClick = {
+                                                        onSelectCompany(comp)
+                                                        companyExpanded = false
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3. Brigade Dropdown
+                            if (selectedCompany != null) {
+                                var brigadeExpanded by remember { mutableStateOf(false) }
+                                val selectableBrigades = brigades.filter { it.id != detail?.dossierId && it.isActive }
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text("Brigade de destination *", style = MaterialTheme.typography.bodySmall, color = c.textMuted)
+                                    Spacer(Modifier.height(4.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                                            .background(c.surface)
+                                            .clickable { brigadeExpanded = true }
+                                            .padding(horizontal = 14.dp),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(selectedBrigade?.name ?: "Sélectionner une brigade...", style = MaterialTheme.typography.bodyMedium, color = if (selectedBrigade != null) c.textPrimary else c.textMuted)
+                                            Icon(Icons.Default.ArrowDropDown, null, tint = c.textMuted)
+                                        }
+
+                                        DropdownMenu(
+                                            expanded = brigadeExpanded,
+                                            onDismissRequest = { brigadeExpanded = false }
+                                        ) {
+                                            selectableBrigades.forEach { br ->
+                                                DropdownMenuItem(
+                                                    text = { Text("${br.code} - ${br.name}", style = MaterialTheme.typography.bodyMedium) },
+                                                    onClick = {
+                                                        onSelectBrigade(br)
+                                                        brigadeExpanded = false
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Text("Commentaire (facultatif)", style = MaterialTheme.typography.bodySmall, color = c.textSecondary, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(6.dp))
                         OutlinedTextField(
                             value = comment,
-                            onValueChange = { comment = it },
+                            onValueChange = { if (it.length <= 2000) comment = it },
                             modifier = Modifier.fillMaxWidth().height(80.dp),
                             shape = RoundedCornerShape(10.dp),
                             colors = OutlinedTextFieldDefaults.colors(
@@ -724,8 +932,16 @@ private fun SectionsPanel(
                                 Button(
                                     onClick = {
                                         fileError = null
+                                        if (investigatedInput.isBlank()) {
+                                            fileError = "Veuillez renseigner l'adresse examinée."
+                                            return@Button
+                                        }
                                         if (selectedCode == "NewAddress" && nouvelleAdresseInput.isBlank()) {
-                                            fileError = "Veuillez saisir la nouvelle adresse avant de valider."
+                                            fileError = "Veuillez saisir la nouvelle adresse."
+                                            return@Button
+                                        }
+                                        if (selectedCode == "OutOfArea" && selectedBrigade == null) {
+                                            fileError = "Veuillez sélectionner la brigade de destination."
                                             return@Button
                                         }
                                         val missingDocs = requiredParts.filter { !pickedDocs.containsKey(it) }
@@ -757,7 +973,7 @@ private fun SectionsPanel(
                                         onClick = {
                                             fileError = null
                                             if (selectedCode == "NewAddress" && nouvelleAdresseInput.isBlank()) {
-                                                fileError = "Veuillez saisir la nouvelle adresse avant de valider."
+                                                fileError = "Veuillez saisir la nouvelle adresse."
                                                 return@Button
                                             }
                                             val missingDocs = requiredParts.filter { !pickedDocs.containsKey(it) }
@@ -785,16 +1001,6 @@ private fun SectionsPanel(
                                     }
                                     Spacer(Modifier.width(8.dp))
                                 }
-
-                                OutlinedButton(
-                                    onClick = { pendingDecisionAction = DecisionAction.VALIDATE },
-                                    enabled = !isSubmitting,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.height(46.dp)
-                                ) {
-                                    Text("Valider", fontWeight = FontWeight.Medium)
-                                }
-                                Spacer(Modifier.width(8.dp))
 
                                 Button(
                                     onClick = { pendingDecisionAction = DecisionAction.VALIDATE_AND_TRANSFER },

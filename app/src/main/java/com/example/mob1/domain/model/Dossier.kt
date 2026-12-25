@@ -23,8 +23,17 @@ data class DossierDetailInfo(
     val workflowState: String,
     val latestOutcome: String,
     val referenceAddress: String,
+    val initialInvestigatedAddress: String = "",
     val hasPendingTransfer: Boolean,
     val requiredDocumentsByOutcome: Map<String, List<String>>
+)
+
+data class OrgUnit(
+    val id: String,
+    val type: String,
+    val code: String,
+    val name: String,
+    val isActive: Boolean
 )
 
 data class UploadDocument(

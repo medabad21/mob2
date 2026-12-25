@@ -4,6 +4,7 @@ import com.example.mob1.domain.model.ApiJsonResult
 import com.example.mob1.domain.model.CorrectionResult
 import com.example.mob1.domain.model.DossierDetailInfo
 import com.example.mob1.domain.model.DossierLoadResult
+import com.example.mob1.domain.model.OrgUnit
 import com.example.mob1.domain.model.UploadDocument
 import com.example.mob1.domain.repository.DossierRepository
 
@@ -27,6 +28,23 @@ class GetDossiersUseCase(private val repository: DossierRepository) {
             outcome = outcome,
             investigatedAddress = investigatedAddress,
             newAddress = newAddress,
+            comment = comment,
+            expectedVersion = expectedVersion,
+            documents = documents
+        )
+
+    suspend fun submitOutOfArea(
+        dossierId: String,
+        investigatedAddress: String,
+        destinationBrigadeUnitId: String,
+        comment: String?,
+        expectedVersion: Int,
+        documents: List<UploadDocument>
+    ): CorrectionResult =
+        repository.submitOutOfArea(
+            dossierId = dossierId,
+            investigatedAddress = investigatedAddress,
+            destinationBrigadeUnitId = destinationBrigadeUnitId,
             comment = comment,
             expectedVersion = expectedVersion,
             documents = documents
@@ -61,6 +79,10 @@ class GetDossiersUseCase(private val repository: DossierRepository) {
 
     suspend fun validateAndTransfer(dossierId: String, expectedVersion: Int): ApiJsonResult =
         repository.validateAndTransfer(dossierId, expectedVersion)
+
+    suspend fun getRegions(): List<OrgUnit> = repository.getRegions()
+
+    suspend fun getUnitChildren(parentId: String): List<OrgUnit> = repository.getUnitChildren(parentId)
 
     suspend fun updateAddress(dossierId: String, newAddress: String, result: String): Boolean =
         repository.updateDossierAddress(dossierId, newAddress, result)

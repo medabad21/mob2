@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.mob1.domain.model.CorrectionResult
 import com.example.mob1.domain.model.Dossier
 import com.example.mob1.domain.model.DossierDetailInfo
+import com.example.mob1.domain.model.OrgUnit
 import com.example.mob1.domain.model.UploadDocument
 import com.example.mob1.domain.usecase.GetDossiersUseCase
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +29,24 @@ class DossierViewModel(
 
     private val _correctionMessage = MutableStateFlow<String?>(null)
     val correctionMessage: StateFlow<String?> = _correctionMessage.asStateFlow()
+
+    private val _regions = MutableStateFlow<List<OrgUnit>>(emptyList())
+    val regions: StateFlow<List<OrgUnit>> = _regions.asStateFlow()
+
+    private val _companies = MutableStateFlow<List<OrgUnit>>(emptyList())
+    val companies: StateFlow<List<OrgUnit>> = _companies.asStateFlow()
+
+    private val _brigades = MutableStateFlow<List<OrgUnit>>(emptyList())
+    val brigades: StateFlow<List<OrgUnit>> = _brigades.asStateFlow()
+
+    private val _selectedRegion = MutableStateFlow<OrgUnit?>(null)
+    val selectedRegion: StateFlow<OrgUnit?> = _selectedRegion.asStateFlow()
+
+    private val _selectedCompany = MutableStateFlow<OrgUnit?>(null)
+    val selectedCompany: StateFlow<OrgUnit?> = _selectedCompany.asStateFlow()
+
+    private val _selectedBrigade = MutableStateFlow<OrgUnit?>(null)
+    val selectedBrigade: StateFlow<OrgUnit?> = _selectedBrigade.asStateFlow()
 
     fun clearCorrectionMessage() {
         _correctionMessage.value = null
@@ -143,10 +162,50 @@ class DossierViewModel(
     fun selectDossier(dossier: Dossier?) {
         _selectedDetail.value = null
         _correctionMessage.value = null
+        _selectedRegion.value = null
+        _selectedCompany.value = null
+        _selectedBrigade.value = null
+        _regions.value = emptyList()
+        _companies.value = emptyList()
+        _brigades.value = emptyList()
         _uiState.update { it.copy(selectedDossier = dossier) }
         if (dossier != null) {
             loadDossierDetail(dossier.id)
         }
+    }
+
+    fun loadRegions() {
+        viewModelScope.launch {
+            _regions.value = getDossiersUseCase.getRegions()
+        }
+    }
+
+    fun selectRegion(region: OrgUnit?) {
+        _selectedRegion.value = region
+        _selectedCompany.value = null
+        _selectedBrigade.value = null
+        _companies.value = emptyList()
+        _brigades.value = emptyList()
+        if (region != null) {
+            viewModelScope.launch {
+                _companies.value = getDossiersUseCase.getUnitChildren(region.id)
+            }
+        }
+    }
+
+    fun selectCompany(company: OrgUnit?) {
+        _selectedCompany.value = company
+        _selectedBrigade.value = null
+        _brigades.value = emptyList()
+        if (company != null) {
+            viewModelScope.launch {
+                _brigades.value = getDossiersUseCase.getUnitChildren(company.id)
+            }
+        }
+    }
+
+    fun selectBrigade(brigade: OrgUnit?) {
+        _selectedBrigade.value = brigade
     }
 
     fun loadDossierDetail(dossierId: String) {
@@ -188,8 +247,54 @@ class DossierViewModel(
             ) {
                 is CorrectionResult.Success -> {
                     _isSubmittingCorrection.value = false
-                    _correctionMessage.value = "Localisation enregistrée avec succès."
+                    selectDossier(null)
+                    loadDossiers()
+                }
+                is CorrectionResult.Conflict -> {
+                    _isSubmittingCorrection.value = false
+                    _correctionMessage.value = res.message
                     loadDossierDetail(dossierId)
+                }
+                is CorrectionResult.Error -> {
+                    _isSubmittingCorrection.value = false
+                    _correctionMessage.value = res.message
+                }
+            }
+        }
+    }
+
+    fun submitOutOfArea(
+        dossierId: String,
+        investigatedAddress: String,
+        destinationBrigadeUnitId: String,
+        comment: String?,
+        documents: List<UploadDocument>
+    ) {
+        if (_isSubmittingCorrection.value) return
+
+        val detail = _selectedDetail.value
+        if (detail == null) {
+            _correctionMessage.value = "Impossible de soumettre : détails du dossier introuvables."
+            return
+        }
+
+        viewModelScope.launch {
+            _isSubmittingCorrection.value = true
+            _correctionMessage.value = null
+
+            when (
+                val res = getDossiersUseCase.submitOutOfArea(
+                    dossierId = dossierId,
+                    investigatedAddress = investigatedAddress,
+                    destinationBrigadeUnitId = destinationBrigadeUnitId,
+                    comment = comment,
+                    expectedVersion = detail.version,
+                    documents = documents
+                )
+            ) {
+                is CorrectionResult.Success -> {
+                    _isSubmittingCorrection.value = false
+                    selectDossier(null)
                     loadDossiers()
                 }
                 is CorrectionResult.Conflict -> {

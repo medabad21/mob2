@@ -8,6 +8,7 @@ import com.example.mob1.domain.model.CorrectionResult
 import com.example.mob1.domain.model.Dossier
 import com.example.mob1.domain.model.DossierDetailInfo
 import com.example.mob1.domain.model.DossierLoadResult
+import com.example.mob1.domain.model.OrgUnit
 import com.example.mob1.domain.model.UploadDocument
 import com.example.mob1.domain.repository.DossierRepository
 import kotlinx.coroutines.Dispatchers
@@ -110,6 +111,8 @@ class DossierRepositoryImpl(private val context: Context) : DossierRepository {
             .takeUnless { it.isBlank() || it == "null" }
             .orEmpty()
 
+        val initialInvestigated = dossierObj.optString("initialInvestigatedAddress").takeUnless { it == "null" }.orEmpty()
+
         return DossierDetailInfo(
             dossierId = dossierObj.optString("id", dossierId),
             version = dossierObj.optInt("version", 0),
@@ -117,6 +120,7 @@ class DossierRepositoryImpl(private val context: Context) : DossierRepository {
             workflowState = dossierObj.optString("workflowState").takeUnless { it == "null" }.orEmpty(),
             latestOutcome = outcomeVal,
             referenceAddress = reservisteObj?.optString("referenceAddress")?.takeUnless { it == "null" }.orEmpty(),
+            initialInvestigatedAddress = initialInvestigated,
             hasPendingTransfer = root.optJSONObject("pendingTransfer") != null,
             requiredDocumentsByOutcome = docsMap
         )
@@ -223,6 +227,98 @@ class DossierRepositoryImpl(private val context: Context) : DossierRepository {
             } catch (e: Exception) {
                 Log.d("MOB_API_RAW", "POST dossier-records/$dossierId/localisation FAILED: ${e.message}")
                 CorrectionResult.Error(0, "Erreur réseau : impossible de confirmer l'enregistrement. Vérifiez l'état du dossier avant de réessayer.")
+            } finally {
+                connection?.disconnect()
+            }
+        }
+    }
+
+    override suspend fun submitOutOfArea(
+        dossierId: String,
+        investigatedAddress: String,
+        destinationBrigadeUnitId: String,
+        comment: String?,
+        expectedVersion: Int,
+        documents: List<UploadDocument>
+    ): CorrectionResult {
+        val token = AuthManager.getFreshAccessToken(context)
+            ?: return CorrectionResult.Error(401, "Session absente ou jeton expiré. Reconnectez-vous.")
+
+        val endpointUrl = "${apiBaseUrl}dossier-records/$dossierId/localisation/out-of-area"
+
+        val payloadJson = JSONObject().apply {
+            put("investigatedAddress", investigatedAddress)
+            put("destinationBrigadeUnitId", destinationBrigadeUnitId)
+            if (!comment.isNullOrBlank()) {
+                put("comment", comment)
+            } else {
+                put("comment", JSONObject.NULL)
+            }
+            put("expectedVersion", expectedVersion)
+        }.toString()
+
+        val boundary = "----MOBBoundary${UUID.randomUUID().toString().replace("-", "")}"
+        val lineEnd = "\r\n"
+        val twoHyphens = "--"
+
+        return withContext(Dispatchers.IO) {
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doInput = true
+                    doOutput = true
+                    useCaches = false
+                    connectTimeout = 20_000
+                    readTimeout = 30_000
+                    setRequestProperty("Authorization", "Bearer $token")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                }
+
+                DataOutputStream(connection.outputStream).use { out ->
+                    out.writeBytes("$twoHyphens$boundary$lineEnd")
+                    out.writeBytes("Content-Disposition: form-data; name=\"payload\"$lineEnd")
+                    out.writeBytes("Content-Type: application/json; charset=UTF-8$lineEnd$lineEnd")
+                    out.write(payloadJson.toByteArray(Charsets.UTF_8))
+                    out.writeBytes(lineEnd)
+
+                    for (doc in documents) {
+                        out.writeBytes("$twoHyphens$boundary$lineEnd")
+                        out.writeBytes("Content-Disposition: form-data; name=\"${doc.partName}\"; filename=\"${doc.fileName}\"$lineEnd")
+                        out.writeBytes("Content-Type: ${doc.mimeType}$lineEnd$lineEnd")
+                        out.write(doc.bytes)
+                        out.writeBytes(lineEnd)
+                    }
+
+                    out.writeBytes("$twoHyphens$boundary$twoHyphens$lineEnd")
+                    out.flush()
+                }
+
+                val status = connection.responseCode
+                val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+                val respText = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+
+                Log.d("MOB_API_RAW", "POST dossier-records/$dossierId/localisation/out-of-area [Status $status]: $respText")
+
+                when (status) {
+                    in 200..299 -> CorrectionResult.Success
+                    409 -> CorrectionResult.Conflict(
+                        "Conflit de version (409) : le dossier a été modifié ailleurs. Les données vont être rechargées."
+                    )
+                    else -> {
+                        val serverCode = runCatching { JSONObject(respText).optString("code") }.getOrNull()
+                        val msg = if (!serverCode.isNullOrBlank()) {
+                            "${safeHttpMessage(status)} ($serverCode)"
+                        } else {
+                            safeHttpMessage(status)
+                        }
+                        CorrectionResult.Error(status, msg)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d("MOB_API_RAW", "POST dossier-records/$dossierId/localisation/out-of-area FAILED: ${e.message}")
+                CorrectionResult.Error(0, "Erreur réseau : impossible d'enregistrer la localisation hors zone.")
             } finally {
                 connection?.disconnect()
             }
@@ -374,6 +470,103 @@ class DossierRepositoryImpl(private val context: Context) : DossierRepository {
                 )
             } catch (_: Exception) {
                 ApiJsonResult(0, null, "Erreur réseau : vérifiez l'état du dossier avant de réessayer.")
+            } finally {
+                connection?.disconnect()
+            }
+        }
+    }
+
+    override suspend fun getRegions(): List<OrgUnit> {
+        val token = AuthManager.getFreshAccessToken(context) ?: return emptyList()
+        return withContext(Dispatchers.IO) {
+            var connection: HttpURLConnection? = null
+            try {
+                val url = URL("${apiBaseUrl}organizational-units?type=REGION")
+                connection = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15_000
+                    readTimeout = 20_000
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                val status = connection.responseCode
+                val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+                val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+
+                Log.d("MOB_API_RAW", "GET organizational-units?type=REGION [Status $status]: $text")
+
+                if (status in 200..299 && text.isNotBlank()) {
+                    val arr = runCatching { org.json.JSONArray(text) }.getOrNull() ?: return@withContext emptyList()
+                    val result = mutableListOf<OrgUnit>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val active = obj.optBoolean("isActive", true)
+                        if (active) {
+                            result.add(
+                                OrgUnit(
+                                    id = obj.optString("id"),
+                                    type = obj.optString("type"),
+                                    code = obj.optString("code"),
+                                    name = obj.optString("name"),
+                                    isActive = active
+                                )
+                            )
+                        }
+                    }
+                    result
+                } else emptyList()
+            } catch (e: Exception) {
+                Log.d("MOB_API_RAW", "GET organizational-units?type=REGION FAILED: ${e.message}")
+                emptyList()
+            } finally {
+                connection?.disconnect()
+            }
+        }
+    }
+
+    override suspend fun getUnitChildren(parentId: String): List<OrgUnit> {
+        if (parentId.isBlank()) return emptyList()
+        val token = AuthManager.getFreshAccessToken(context) ?: return emptyList()
+        return withContext(Dispatchers.IO) {
+            var connection: HttpURLConnection? = null
+            try {
+                val url = URL("${apiBaseUrl}organizational-units/$parentId/children")
+                connection = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15_000
+                    readTimeout = 20_000
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                val status = connection.responseCode
+                val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+                val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+
+                Log.d("MOB_API_RAW", "GET organizational-units/$parentId/children [Status $status]: $text")
+
+                if (status in 200..299 && text.isNotBlank()) {
+                    val arr = runCatching { org.json.JSONArray(text) }.getOrNull() ?: return@withContext emptyList()
+                    val result = mutableListOf<OrgUnit>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val active = obj.optBoolean("isActive", true)
+                        if (active) {
+                            result.add(
+                                OrgUnit(
+                                    id = obj.optString("id"),
+                                    type = obj.optString("type"),
+                                    code = obj.optString("code"),
+                                    name = obj.optString("name"),
+                                    isActive = active
+                                )
+                            )
+                        }
+                    }
+                    result
+                } else emptyList()
+            } catch (e: Exception) {
+                Log.d("MOB_API_RAW", "GET organizational-units/$parentId/children FAILED: ${e.message}")
+                emptyList()
             } finally {
                 connection?.disconnect()
             }
